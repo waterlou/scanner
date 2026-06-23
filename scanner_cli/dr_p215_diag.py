@@ -119,7 +119,24 @@ def main() -> int:
     except usb.core.USBError as e:
         info(f"  clear_halt(out): {e}")
 
-    # 5d. Brief delay for the device to wake from low-power state.
+    # 5d. Try sending SET_FEATURE for DEVICE_REMOTE_WAKEUP — fully wakes
+    # the device from suspend.
+    info("sending SET_FEATURE (DEVICE_REMOTE_WAKEUP)...")
+    try:
+        dev.ctrl_transfer(0x00, 0x03, 0x0001, 0, 0, timeout=5000)
+        info("  SET_FEATURE OK")
+    except usb.core.USBError as e:
+        info(f"  SET_FEATURE: {e}")
+
+    # 5e. Try SET_INTERFACE to re-select the interface (in case it's stalled)
+    info("sending SET_INTERFACE(0,0)...")
+    try:
+        dev.set_interface_altsetting(0, 0)
+        info("  SET_INTERFACE OK")
+    except usb.core.USBError as e:
+        info(f"  SET_INTERFACE: {e}")
+
+    # 5f. Brief delay for the device to wake from low-power state.
     info("sleeping 0.5s for the device to wake...")
     time.sleep(0.5)
 
