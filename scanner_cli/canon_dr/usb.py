@@ -146,12 +146,12 @@ class USBSession:
         self._ep_out = usb.util.find_descriptor(
             intf,
             custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress)
-            == usb.util.OUT,
+            == usb.util.ENDPOINT_OUT,
         )
         self._ep_in = usb.util.find_descriptor(
             intf,
             custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress)
-            == usb.util.IN,
+            == usb.util.ENDPOINT_IN,
         )
         if self._ep_out is None or self._ep_in is None:
             raise RuntimeError("Could not locate bulk IN/OUT endpoints")
