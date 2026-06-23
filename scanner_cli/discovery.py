@@ -1,25 +1,35 @@
-"""Device discovery via the macOS ImageCaptureCore framework.
+"""Device discovery for scanner-cli.
 
-Uses the public ``ICDeviceBrowser`` class to enumerate USB/network scanners
-visible to the system. ``ICDeviceManager`` was removed in macOS 26's SDK;
-``ICDeviceBrowser`` is the supported replacement.
+Two sources, merged into one ``ScannerInfo`` list:
+
+1. **ICA** (``ImageCaptureCore``) — macOS's own scanner framework. Works
+   out of the box for any scanner that has a built-in macOS driver, but
+   on Apple Silicon the DR-P215II has no such driver (Canon dropped
+   support after Intel).
+
+2. **pyusb** — direct USB enumeration. We only list devices whose
+   (vendor, product) ID matches a known Canon DR-series unit. The actual
+   USB access still needs elevated privileges; that is handled at the
+   CLI layer, not here.
 """
 
 from __future__ import annotations
 
 import objc
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from Foundation import NSObject, NSRunLoop, NSDate
 import ImageCaptureCore as I
 
+from scanner_cli.canon_dr.usb import list_usb_scanners, USBScannerDevice
+
 
 @dataclass
 class ScannerInfo:
     name: str
-    ica_uuid: str       # ICDevice.UUIDString() — stable across sessions
+    ica_uuid: str            # ICDevice.UUIDString() — empty for pyusb-only
     product_kind: str
     serial: str
     transport: str
@@ -29,6 +39,8 @@ class ScannerInfo:
     usb_location_id: int
     functional_unit_types: list[int]  # ICScannerFunctionalUnitType values
     system_symbol: str
+    backend: str = "ica"     # "ica" or "canon_dr" (pyusb)
+    raw: object = field(default=None, repr=False)  # backend-specific handle
 
     @property
     def has_flatbed(self) -> bool:
@@ -49,8 +61,11 @@ class ScannerInfo:
         if I.ICScannerFunctionalUnitTypeNegativeTransparency in self.functional_unit_types:
             units.append("negative-transparency")
         unit_str = "+".join(units) if units else "unknown"
+        backend_tag = f"  [backend={self.backend}]" if self.backend != "ica" else ""
+        id_str = self.ica_uuid or f"usb:{self.usb_vendor_id:04x}:{self.usb_product_id:04x}"
         return (
-            f"{self.name}  [{self.ica_uuid}]\n"
+            f"{self.name}  [{id_str}]"
+            f"{backend_tag}\n"
             f"    product={self.product_kind or 'n/a'}  serial={self.serial or 'n/a'}\n"
             f"    transport={self.transport}  location={self.location or 'n/a'}\n"
             f"    usb=0x{self.usb_vendor_id:04x}:0x{self.usb_product_id:04x}  "
@@ -92,6 +107,20 @@ class ScannerBrowser:
         self._browser: Optional[object] = None
 
     def list(self) -> list[ScannerInfo]:
+        infos = self._list_ica() + self._list_pyusb()
+        # Dedupe by (vendor_id, product_id, serial) so an entry reported by
+        # both backends (unlikely but possible) doesn't appear twice.
+        seen: set[tuple] = set()
+        unique: list[ScannerInfo] = []
+        for info in infos:
+            key = (info.usb_vendor_id, info.usb_product_id, info.serial)
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(info)
+        return unique
+
+    def _list_ica(self) -> list[ScannerInfo]:
         self._delegate = _DiscoveryDelegate.alloc().init()
         self._browser = I.ICDeviceBrowser.alloc().init()
         self._browser.setDelegate_(self._delegate)
@@ -122,6 +151,34 @@ class ScannerBrowser:
                 continue
         return infos
 
+    def _list_pyusb(self) -> list[ScannerInfo]:
+        """List Canon DR-series scanners via raw USB enumeration.
+
+        This does *not* claim the interface, so it works without sudo —
+        it just shows up whether the device is present at the USB level.
+        """
+        from scanner_cli.canon_dr import KNOWN_PIDS
+        out: list[ScannerInfo] = []
+        for dev in list_usb_scanners():
+            if dev.product_id not in KNOWN_PIDS:
+                continue
+            out.append(ScannerInfo(
+                name=dev.product_string,
+                ica_uuid="",
+                product_kind=dev.product_string,
+                serial=dev.serial or "",
+                transport="USB",
+                location=f"bus={dev.bus} addr={dev.address}",
+                usb_vendor_id=dev.vendor_id,
+                usb_product_id=dev.product_id,
+                usb_location_id=0,
+                functional_unit_types=[I.ICScannerFunctionalUnitTypeDocumentFeeder],
+                system_symbol="",
+                backend="canon_dr",
+                raw=dev,
+            ))
+        return out
+
     def find(
         self, ica_uuid: Optional[str] = None, name: Optional[str] = None
     ) -> tuple[object, ScannerInfo]:
@@ -129,7 +186,7 @@ class ScannerBrowser:
         if ica_uuid:
             for d in devices:
                 if d.ica_uuid == ica_uuid:
-                    return self._raw_device(ica_uuid), d
+                    return self._raw_device(d), d
             raise LookupError(f"No scanner with UUID={ica_uuid!r}")
         if name:
             needle = name.lower()
@@ -137,23 +194,29 @@ class ScannerBrowser:
             if not matches:
                 raise LookupError(f"No scanner matching name {name!r}")
             if len(matches) > 1:
-                ids = ", ".join(f"{d.name}({d.ica_uuid})" for d in matches)
+                ids = ", ".join(
+                    f"{d.name}({d.ica_uuid or 'usb'})" for d in matches
+                )
                 raise LookupError(f"Multiple scanners match {name!r}: {ids}")
-            return self._raw_device(matches[0].ica_uuid), matches[0]
+            return self._raw_device(matches[0]), matches[0]
         if not devices:
             raise LookupError("No scanners detected")
         if len(devices) > 1:
-            ids = ", ".join(f"{d.name}({d.ica_uuid})" for d in devices)
+            ids = ", ".join(
+                f"{d.name}({d.ica_uuid or 'usb'})" for d in devices
+            )
             raise LookupError(
                 f"Multiple scanners present; specify --device or --name: {ids}"
             )
         only = devices[0]
-        return self._raw_device(only.ica_uuid), only
+        return self._raw_device(only), only
 
-    def _raw_device(self, uuid: str) -> object:
-        if self._delegate is None or uuid not in self._delegate._by_uuid:
-            raise LookupError(f"Device {uuid!r} is no longer available")
-        return self._delegate._by_uuid[uuid]
+    def _raw_device(self, info: ScannerInfo) -> object:
+        if info.backend == "canon_dr":
+            return info.raw  # already the USBScannerDevice
+        if self._delegate is None or info.ica_uuid not in self._delegate._by_uuid:
+            raise LookupError(f"Device {info.ica_uuid!r} is no longer available")
+        return self._delegate._by_uuid[info.ica_uuid]
 
     @staticmethod
     def _info_for(device) -> ScannerInfo:

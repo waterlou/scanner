@@ -1,4 +1,19 @@
-"""Command-line interface for scanner_cli."""
+"""Command-line interface for scanner-cli.
+
+Subcommands:
+  list     — list attached scanners (ICA + pyusb)
+  info     — show details about one scanner
+  scan     — scan and save to a JPEG file
+
+Backends:
+  * ``ica``        — ImageCaptureCore (works for any scanner with a
+                     built-in macOS driver)
+  * ``canon_dr``   — pyusb + the SANE ``canon_dr`` protocol, ported.
+                     Used for the Canon DR-P215II and similar DR-series
+                     units that have no Apple Silicon driver. Requires
+                     elevated privileges (sudo / NOPASSWD / osascript
+                     admin dialog) — see ``privilege.py``.
+"""
 
 from __future__ import annotations
 
@@ -9,27 +24,34 @@ from pathlib import Path
 
 from scanner_cli import __version__
 from scanner_cli.discovery import ScannerBrowser
-from scanner_cli.scanner import ColorMode, ScanRequest, Scanner, UnitType
+from scanner_cli.privilege import ELEVATED_FLAG, reexec_if_needed
+from scanner_cli.privilege import strip_elevated_argv
 import ImageCaptureCore as I
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _err(msg: str) -> "NoReturn":  # type: ignore[name-defined]
-    print(f"error: {msg}", file=sys.stderr)
-    raise SystemExit(2)
-
-
-def _default_output() -> Path:
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return Path(f"scan-{ts}.jpg")
 
 
 # ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
+
+def _color_for_mode(mode: str):
+    # Local import — the ICA scanner module pulls in PyObjC which is heavy.
+    from scanner_cli.scanner import ColorMode as IcaColorMode
+    mapping = {
+        "color": IcaColorMode.color,
+        "gray":  IcaColorMode.gray,
+        "bw":    IcaColorMode.bw,
+    }
+    return mapping[mode]
+
+
+def _color_for_canon(mode: str):
+    from scanner_cli.canon_dr import ColorMode as CanonColorMode
+    return {
+        "color": CanonColorMode.COLOR,
+        "gray":  CanonColorMode.GRAY,
+        "bw":    CanonColorMode.BW,
+    }[mode]
+
 
 def cmd_list(args: argparse.Namespace) -> int:
     browser = ScannerBrowser(timeout=args.timeout)
@@ -41,9 +63,11 @@ def cmd_list(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         print(
-            "  - macOS's built-in ImageCapture drivers must support the device "
-            "(Canon DR-P215II needs the system 'Canon Scanner Driver' on "
-            "Intel Macs; on Apple Silicon try 'VueScan' or SANE if absent).",
+            "  - On Apple Silicon, the Canon DR-P215II has no built-in macOS\n"
+            "    driver — but scanner-cli will still detect it via USB if it's\n"
+            "    plugged in (look for [backend=canon_dr]). If neither appears,\n"
+            "    try `diskutil unmountDisk /dev/diskN` for any volumes it\n"
+            "    has auto-mounted (e.g. ONTOUCHLITE).",
             file=sys.stderr,
         )
         return 1
@@ -61,15 +85,6 @@ def cmd_info(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(info.summary())
-    caps = Scanner(raw).capabilities()
-    fut = caps.get("functional_unit_types", [])
-    fut_names = []
-    if I.ICScannerFunctionalUnitTypeFlatbed in fut:
-        fut_names.append("flatbed")
-    if I.ICScannerFunctionalUnitTypeDocumentFeeder in fut:
-        fut_names.append("feeder")
-    print(f"    live_fut=[{', '.join(fut_names) or 'none'}]  "
-          f"transport={caps['transport']}")
     return 0
 
 
@@ -81,20 +96,26 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Using: {info.name}  [{info.ica_uuid}]", file=sys.stderr)
+    print(f"Using: {info.name}  backend={info.backend}", file=sys.stderr)
+
+    output = Path(args.output).expanduser() if args.output else _default_output()
+    if info.backend == "canon_dr":
+        return _scan_canon_dr(raw, info, args, output)
+    return _scan_ica(raw, info, args, output)
+
+
+def _scan_ica(raw, info, args, output: Path) -> int:
+    from scanner_cli.scanner import ScanRequest, Scanner, UnitType
 
     req = ScanRequest(
         resolution=args.resolution,
-        mode=ColorMode(args.mode),
+        mode=_color_for_mode(args.mode),
         duplex=args.duplex,
         document_size=args.size,
         unit=UnitType(args.unit) if args.unit else None,
         jpeg_quality=args.quality,
         timeout=args.scan_timeout,
     )
-
-    output = Path(args.output).expanduser() if args.output else _default_output()
-
     print(
         f"Scanning: {req.resolution}dpi {req.mode.value} "
         f"size={req.document_size} duplex={req.duplex} → {output}",
@@ -109,17 +130,66 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _scan_canon_dr(raw, info, args, output: Path) -> int:
+    from scanner_cli.canon_dr import CanonDRDriver, ScanOptions, open_session
+
+    # The actual USB access needs elevation. Re-exec if needed.
+    reexec_if_needed(sys.argv)
+
+    print(
+        f"Scanning: {args.resolution}dpi {args.mode} duplex={args.duplex} → {output}",
+        file=sys.stderr,
+    )
+    dev = raw  # USBScannerDevice
+    try:
+        sess = open_session(dev.vendor_id, dev.product_id)
+    except Exception as exc:
+        print(f"error: cannot open USB session: {exc}", file=sys.stderr)
+        return 1
+    try:
+        driver = CanonDRDriver(sess)
+        try:
+            identity = driver.inquire()
+        except Exception as exc:
+            print(f"error: INQUIRY failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Device: {identity['vendor']} {identity['product']} v{identity['version']}",
+              file=sys.stderr)
+
+        opts = ScanOptions(
+            resolution=args.resolution,
+            mode=_color_for_canon(args.mode),
+            duplex=args.duplex,
+            jpeg_quality=max(0, min(7, (args.quality - 1) // 14)),  # 1-100 → 0-7
+            paper_length_in=float(args.paper_length or 11.0),
+        )
+        data = driver.scan(opts)
+    finally:
+        sess.close()
+
+    if not data:
+        print("error: scan produced no data", file=sys.stderr)
+        return 1
+    output.write_bytes(data)
+    print(f"Wrote {output}  ({len(data)} bytes)", file=sys.stderr)
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
+
+def _default_output() -> Path:
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return Path(f"scan-{ts}.jpg")
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="scanner",
         description=(
-            "Control ICA-compliant scanners (e.g. Canon DR-P215II) on Apple "
-            "Silicon Macs and save scans to JPEG. Uses the native "
-            "ImageCaptureCore framework, no third-party driver required."
+            "Control ICA-compliant scanners (and Canon DR-series via pyusb) "
+            "on Apple Silicon Macs and save scans to JPEG."
         ),
     )
     p.add_argument("--version", action="version", version=f"scanner {__version__}")
@@ -154,7 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="scan resolution in DPI (default: 300)",
     )
     p_scan.add_argument(
-        "-m", "--mode", choices=[m.value for m in ColorMode], default="color",
+        "-m", "--mode", choices=["color", "gray", "bw"], default="color",
         help="color mode (default: color)",
     )
     p_scan.add_argument(
@@ -167,12 +237,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="scan both sides (requires a feeder that supports duplex)",
     )
     p_scan.add_argument(
-        "--unit", choices=[u.value for u in UnitType], default=None,
+        "--unit", choices=["flatbed", "feeder"], default=None,
         help="which functional unit to use (default: auto)",
     )
     p_scan.add_argument(
         "--quality", type=int, default=90,
         help="JPEG quality 1-100 (default: 90)",
+    )
+    p_scan.add_argument(
+        "--paper-length", type=float, default=11.0,
+        help="paper length in inches for the DR-series feeder (default: 11)",
     )
     p_scan.add_argument(
         "--scan-timeout", type=float, default=60.0,
@@ -188,6 +262,9 @@ def build_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    argv = strip_elevated_argv(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)
