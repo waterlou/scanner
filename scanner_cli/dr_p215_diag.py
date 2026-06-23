@@ -99,7 +99,7 @@ def main() -> int:
     info("sending GET_DESCRIPTOR (control) to wake the device...")
     try:
         r = dev.ctrl_transfer(0x80, 0x06, 0x0100, 0, 18, timeout=5000)
-        info(f"GET_DESCRIPTOR OK, {len(r)} bytes: {r.hex()[:32]}...")
+        info(f"GET_DESCRIPTOR OK, {len(r)} bytes: {bytes(r).hex()[:32]}...")
     except usb.core.USBError as e:
         info(f"GET_DESCRIPTOR failed: {e}")
         info("device is unresponsive; try unplug/replug")
