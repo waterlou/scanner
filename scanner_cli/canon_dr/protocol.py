@@ -352,14 +352,15 @@ class ProtocolError(RuntimeError):
 class CanonDRDriver:
     """High-level driver for the Canon DR-P215II (and similar DR-series)."""
 
-    def __init__(self, session: USBSession):
+    def __init__(self, session: USBSession, debug: bool = False):
         self._s = session
+        self._debug = debug
         self._inquiry: bytes = b""
 
     # ---- identification --------------------------------------------------
 
     def inquire(self) -> dict:
-        data = self._s.execute(cdb_inquiry(36), in_length=36)
+        data = self._s.execute(cdb_inquiry(36), in_length=36, debug=self._debug)
         if len(data) < 36:
             raise ProtocolError(f"short INQUIRY: {len(data)} bytes")
         if (data[0] & 0x1F) != 0x06:

@@ -147,7 +147,7 @@ def _scan_canon_dr(raw, info, args, output: Path) -> int:
         print(f"error: cannot open USB session: {exc}", file=sys.stderr)
         return 1
     try:
-        driver = CanonDRDriver(sess)
+        driver = CanonDRDriver(sess, debug=args.debug)
         try:
             identity = driver.inquire()
         except Exception as exc:
@@ -256,6 +256,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-elevate", action="store_true",
         help="skip the admin-privilege prompt (will fail at USB claim; "
              "useful to test the protocol code path)",
+    )
+    p_scan.add_argument(
+        "--debug", action="store_true",
+        help="verbose USB-level logging (CDB bytes, response lengths, status)",
     )
     p_scan.set_defaults(func=cmd_scan)
 

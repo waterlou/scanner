@@ -175,6 +175,7 @@ class USBSession:
         out_data: Optional[bytes] = None,
         in_length: int = 0,
         timeout: int = USB_PACKET_TIMEOUT_MS,
+        debug: bool = False,
     ) -> bytes:
         """Send a SCSI command and (optionally) receive data.
 
@@ -192,30 +193,57 @@ class USBSession:
         if len(cdb) != 12:
             raise ValueError(f"CDB must be 12 bytes, got {len(cdb)}")
 
+        if debug:
+            print(f"  [usb] cdb: {cdb.hex()}", file=__import__("sys").stderr)
+
         # --- command phase ----------------------------------------------------
         cmd_pkt = _wrap_header(12, PKT_TYPE_CMD, PKT_FLAG_CMD) + cdb
-        self._ep_out.write(cmd_pkt, timeout=timeout)
+        if debug:
+            print(f"  [usb] cmd_pkt: {cmd_pkt.hex()}", file=__import__("sys").stderr)
+        written = self._ep_out.write(cmd_pkt, timeout=timeout)
+        if debug:
+            print(f"  [usb] wrote {written} bytes (cmd)", file=__import__("sys").stderr)
 
         # --- data-out phase ---------------------------------------------------
         if out_data is not None:
             out_pkt = _wrap_header(len(out_data), PKT_TYPE_DATAOUT, PKT_FLAG_DATAOUT) + out_data
-            self._ep_out.write(out_pkt, timeout=timeout)
+            written = self._ep_out.write(out_pkt, timeout=timeout)
+            if debug:
+                print(f"  [usb] wrote {written} bytes (out)", file=__import__("sys").stderr)
 
         # --- data-in phase ----------------------------------------------------
         data = b""
         if in_length > 0:
-            in_pkt = self._ep_in.read(
-                USB_HEADER_LEN + in_length, timeout=timeout
-            )
-            in_bytes = bytes(in_pkt)
-            if len(in_bytes) < USB_HEADER_LEN:
-                raise USBError("short read: missing packet header")
-            data = in_bytes[USB_HEADER_LEN:]
+            try:
+                in_pkt = self._ep_in.read(
+                    USB_HEADER_LEN + in_length, timeout=timeout
+                )
+                in_bytes = bytes(in_pkt)
+                if debug:
+                    print(
+                        f"  [usb] read {len(in_bytes)} bytes (in): "
+                        f"{in_bytes[:USB_HEADER_LEN].hex()} | data={in_bytes[USB_HEADER_LEN:].hex()[:40]}...",
+                        file=__import__("sys").stderr,
+                    )
+                if len(in_bytes) < USB_HEADER_LEN:
+                    raise USBError("short read: missing packet header")
+                data = in_bytes[USB_HEADER_LEN:]
+            except Exception as e:
+                if debug:
+                    print(f"  [usb] in-phase read failed: {e!r}", file=__import__("sys").stderr)
+                raise
 
         # --- status phase -----------------------------------------------------
-        status = self._read_status(timeout=timeout)
-        if status != 0:
-            raise USBError(f"scanner returned status {status:#04x}")
+        try:
+            status = self._read_status(timeout=timeout)
+            if debug:
+                print(f"  [usb] status: 0x{status:02x}", file=__import__("sys").stderr)
+            if status != 0:
+                raise USBError(f"scanner returned status {status:#04x}")
+        except Exception as e:
+            if debug:
+                print(f"  [usb] status read failed: {e!r}", file=__import__("sys").stderr)
+            raise
         return data
 
     def _read_status(self, timeout: int) -> int:
