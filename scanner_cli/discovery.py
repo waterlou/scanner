@@ -190,7 +190,16 @@ class ScannerBrowser:
             raise LookupError(f"No scanner with UUID={ica_uuid!r}")
         if name:
             needle = name.lower()
-            matches = [d for d in devices if needle in d.name.lower()]
+            # Match the literal substring, or — when the needle is short —
+            # match on the alphanumeric-only "stem" of the name, so things
+            # like "P-215" still find "CANON   DR-P215".
+            def _stem(s: str) -> str:
+                return "".join(c for c in s.lower() if c.isalnum())
+            matches = [
+                d for d in devices
+                if needle in d.name.lower() or needle in _stem(d.name)
+                or _stem(d.name).endswith(needle.replace("-", ""))
+            ]
             if not matches:
                 raise LookupError(f"No scanner matching name {name!r}")
             if len(matches) > 1:

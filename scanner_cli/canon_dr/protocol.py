@@ -88,14 +88,21 @@ OP_FEED      = 0x01  # load the next sheet
 
 # ---- Helpers for building CDBs / payloads ----------------------------------
 
-def _putnbyte(pnt: bytearray, value: int, nbytes: int) -> None:
+def _putnbyte_at(buf: bytearray, offset: int, value: int, nbytes: int) -> None:
+    """Write ``value`` as an n-byte big-endian field at ``buf[offset:]``."""
     for i in range(nbytes - 1, -1, -1):
-        pnt[i] = value & 0xFF
+        buf[offset + i] = value & 0xFF
         value >>= 8
 
 
-def _setbitfield(buf: bytearray, mask: int, shift: int, val: int) -> None:
-    buf[0] = (buf[0] & ~(mask << shift)) | ((val & mask) << shift)
+def _putnbyte(pnt: bytearray, value: int, nbytes: int) -> None:
+    """Backward-compat alias: write a big-endian field starting at pnt[0]."""
+    _putnbyte_at(pnt, 0, value, nbytes)
+
+
+def _setbitfield_at(buf: bytearray, offset: int, mask: int, shift: int, val: int) -> None:
+    """Set a bit-field within ``buf`` at ``offset``."""
+    buf[offset] = (buf[offset] & ~(mask << shift)) | ((val & mask) << shift)
 
 
 # ---- Window descriptor (matches the WD_* macros) ----------------------------
@@ -122,12 +129,12 @@ def build_window_desc(
     d = bytearray(0x2C)
     d[0x00] = wid
     # 0x01: AUTO bit (always 0 in our flow)
-    _putnbyte(d[0x02:0x02 + 2], x_res, 2)
-    _putnbyte(d[0x04:0x04 + 2], y_res, 2)
-    _putnbyte(d[0x06:0x06 + 4], ul_x, 4)
-    _putnbyte(d[0x0A:0x0A + 4], ul_y, 4)
-    _putnbyte(d[0x0E:0x0E + 4], width, 4)
-    _putnbyte(d[0x12:0x12 + 4], length, 4)
+    _putnbyte_at(d, 0x02, x_res, 2)
+    _putnbyte_at(d, 0x04, y_res, 2)
+    _putnbyte_at(d, 0x06, ul_x, 4)
+    _putnbyte_at(d, 0x0A, ul_y, 4)
+    _putnbyte_at(d, 0x0E, width, 4)
+    _putnbyte_at(d, 0x12, length, 4)
     # 0x16 brightness, 0x17 threshold, 0x18 contrast — left as 0x80
     d[0x16] = 0x80
     d[0x17] = 0x80
@@ -213,7 +220,7 @@ def cdb_scan(xfer_length: int) -> bytes:
 def cdb_object_position(autofeed: int) -> bytes:
     c = bytearray(12)
     c[0] = OP_OBJECT_POSITION
-    _setbitfield(c[1:2], 0x07, 0, autofeed)
+    _setbitfield_at(c, 1, 0x07, 0, autofeed)
     return bytes(c)
 
 
@@ -255,7 +262,7 @@ def build_ssm_buffer_page_v3() -> bytes:
     """BUFFER (0x32) page — async + front/back-buffering enabled."""
     p = bytearray(0x0E)
     # byte 6: duplex (bit 1)
-    _setbitfield(p[6:7], 1, 1, 1)
+    _setbitfield_at(p, 6, 1, 1, 1)
     p[7] = 0
     # byte 0x0A: async(bit 6) | ald(bit 5) | fb(bit 4) | card(bit 3)
     p[0x0A] = (1 << 6) | (1 << 5) | (1 << 4)
@@ -299,26 +306,26 @@ def cdb_set_scan_mode_v3(
     pay[6:] = page
     c = bytearray(12)
     c[0] = OP_SET_SCAN_MODE
-    _setbitfield(c[1:2], 1, 4, 1)  # PF bit
+    _setbitfield_at(c, 1, 1, 4, 1)  # PF bit
     c[4] = SSM_PAY_LEN
     return c, bytes(pay)
 
 
 def cdb_set_scan_mode2(page_code: int, page: bytes) -> tuple[bytes, bytes]:
-    """SET_SCAN_MODE2 with the SSM2_PAY_LEN wrapper."""
+    """SET_SCAN_MODE2: the payload is the bare 16-byte page (no header).
+
+    The CDB carries the page code and the transfer length; the page bytes
+    are sent as the out_data phase. (See canon_dr.c, "set_scan_mode2" —
+    the ``out`` buffer IS the page.)
+    """
     SSM2_PAY_LEN = 0x10
-    pay = bytearray(SSM2_PAY_LEN)
-    pay[0] = 0
-    pay[1] = 0
-    pay[2] = page_code
-    pay[3:8] = b"\x00\x00\x00\x00\x00"
-    pay[8] = SSM2_PAY_LEN
-    pay[9:] = page
+    if len(page) != SSM2_PAY_LEN:
+        page = (page + b"\x00" * SSM2_PAY_LEN)[:SSM2_PAY_LEN]
     c = bytearray(12)
     c[0] = OP_SET_SCAN_MODE2
     c[2] = page_code
     c[8] = SSM2_PAY_LEN
-    return bytes(c), bytes(pay)
+    return bytes(c), bytes(page)
 
 
 # ---- High-level scan flow --------------------------------------------------
