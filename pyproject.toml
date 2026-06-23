@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scanner-cli"
+version = "0.1.0"
+description = "CLI to control the Canon DR-P215II (and other ICA-compliant scanners) on Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "scanner-cli" }]
+dependencies = [
+    "pyobjc-framework-ImageCaptureCore>=10.2",
+    "pyobjc-framework-Quartz>=10.2",
+    "Pillow>=10.0",
+]
+
+[project.scripts]
+scanner = "scanner_cli.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/local/scanner-cli"
+
+[tool.setuptools.packages.find]
+include = ["scanner_cli*"]
