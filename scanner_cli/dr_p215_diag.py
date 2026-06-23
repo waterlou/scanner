@@ -104,6 +104,20 @@ def main() -> int:
         info(f"GET_DESCRIPTOR failed: {e}")
         info("device is unresponsive; try unplug/replug")
 
+    # 5b. Try to clear halt on the bulk IN endpoint (fixes stalled endpoints
+    # left over from the mass-storage driver's previous activity).
+    info("clearing halt on bulk IN endpoint...")
+    try:
+        dev.clear_halt(ep_in)
+        info("  clear_halt(in) OK")
+    except usb.core.USBError as e:
+        info(f"  clear_halt(in): {e}")
+    try:
+        dev.clear_halt(ep_out)
+        info("  clear_halt(out) OK")
+    except usb.core.USBError as e:
+        info(f"  clear_halt(out): {e}")
+
     # 6. Try TEST_UNIT_READY
     info("sending TEST_UNIT_READY...")
     tur = bytes([0x00] + [0x00] * 11)  # 12-byte CDB
@@ -116,6 +130,36 @@ def main() -> int:
         info(f"  status: {bytes(s).hex()}  (last byte = status code)")
     except usb.core.USBError as e:
         info(f"  TEST_UNIT_READY failed: {e}")
+
+    # 6b. If still failing, try a USB device reset
+    info("if bulk still failing, attempting USB device reset...")
+    try:
+        dev.reset()
+        info("  reset() called; device will re-enumerate")
+        time.sleep(1.0)
+        # Re-claim the interface
+        try:
+            usb.util.claim_interface(dev, 0)
+        except usb.core.USBError:
+            pass
+        # Re-fetch endpoints
+        cfg = dev.get_active_configuration()
+        intf = cfg[(0, 0)]
+        ep_out = usb.util.find_descriptor(intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT)
+        ep_in = usb.util.find_descriptor(intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN)
+        info(f"  re-acquired endpoints: OUT={ep_out.bEndpointAddress:#x} IN={ep_in.bEndpointAddress:#x}")
+    except usb.core.USBError as e:
+        info(f"  reset failed: {e}")
+
+    # 6c. Retry TEST_UNIT_READY after reset
+    info("retrying TEST_UNIT_READY after reset...")
+    try:
+        w = ep_out.write(cmd, timeout=5000)
+        info(f"  wrote {w} bytes")
+        s = ep_in.read(USB_STATUS_LEN, timeout=5000)
+        info(f"  status: {bytes(s).hex()}  (last byte = status code)")
+    except usb.core.USBError as e:
+        info(f"  TEST_UNIT_READY (post-reset) failed: {e}")
 
     # 7. Try INQUIRY
     info("sending INQUIRY (alloc=36)...")
