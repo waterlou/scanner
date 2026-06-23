@@ -118,6 +118,46 @@ def main() -> int:
     except usb.core.USBError as e:
         info(f"  clear_halt(out): {e}")
 
+    # 5c. Try the standard USB Mass Storage Bulk-Only Transport protocol.
+    # If the device is in CD-ROM emulation mode, it responds to CBW/CSW but
+    # ignores Canon's custom 12-byte framing. This will tell us.
+    info("trying standard USB BOT (CBW/CSW) INQUIRY...")
+    try:
+        import struct
+        # CBW (31 bytes): sig(4) + tag(4) + data_len(4) + flags(1) + lun(1) + cdb_len(1) + cdb(16)
+        cbw = struct.pack(
+            "<IIIBBB",
+            0x43425355,    # "USBC" signature
+            0xDEADBEEF,    # tag
+            36,            # data transfer length (36 bytes of INQUIRY data)
+            0x80,          # flags: direction=IN
+            0,             # LUN
+            6,             # CBWCBLength (6-byte INQUIRY CDB)
+        )
+        cdb = bytes([0x12, 0x00, 0x00, 0x00, 36, 0x00])  # 6-byte INQUIRY
+        cbw += cdb + b"\x00" * (16 - len(cdb))  # pad to 16 bytes
+        info(f"  cbw: {cbw.hex()}")
+        ep_out.write(cbw, timeout=5000)
+        info("  cbw written")
+        # Read the data (36 bytes) + CSW (13 bytes)
+        try:
+            data = bytes(ep_in.read(36, timeout=5000))
+            info(f"  read 36 bytes: {data.hex()}")
+            csw = bytes(ep_in.read(13, timeout=5000))
+            info(f"  csw: {csw.hex()}")
+            if len(csw) >= 13 and csw[:4] == b"USBS":
+                csw_status = csw[12]
+                info(f"  csw status: {csw_status} (0=success, 1=fail)")
+                if csw_status == 0 and len(data) >= 16:
+                    vendor = data[8:16].decode("ascii", errors="replace").rstrip()
+                    product = data[16:32].decode("ascii", errors="replace").rstrip() if len(data) >= 32 else ""
+                    info(f"  INQUIRY responded (CD-ROM mode): vendor={vendor!r} product={product!r}")
+                    info("  this confirms the device is in CD-ROM mode")
+        except usb.core.USBTimeoutError:
+            info("  BOT data read timed out too — bulk IN is completely dead")
+    except usb.core.USBError as e:
+        info(f"  BOT write failed: {e}")
+
     # 6. Try TEST_UNIT_READY
     info("sending TEST_UNIT_READY...")
     tur = bytes([0x00] + [0x00] * 11)  # 12-byte CDB
