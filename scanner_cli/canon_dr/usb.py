@@ -65,22 +65,18 @@ class USBScannerDevice:
 
 def list_usb_scanners() -> list[USBScannerDevice]:
     """Enumerate USB devices matching known Canon DR-series vendor/product IDs."""
-    # Vendor: Canon Inc. = 0x1083
-    # Add more product IDs as we test them.
-    known = {
-        0x1642: "DR-P215 / P-215",
-        0x1643: "P-208",
-        0x1908: "DR-P215II (some revs)",
-    }
+    # Import here to avoid a circular import at module load time
+    # (canon_dr/__init__.py imports from this module).
+    from . import KNOWN_PIDS
     out: list[USBScannerDevice] = []
     for dev in usb.core.find(find_all=True):
         pid = dev.idProduct
-        if dev.idVendor != 0x1083 or pid not in known:
+        if dev.idVendor != 0x1083 or pid not in KNOWN_PIDS:
             continue
         try:
-            product = dev.product or known[pid]
+            product = dev.product or KNOWN_PIDS[pid]
         except (NotImplementedError, usb.core.USBError):
-            product = known[pid]
+            product = KNOWN_PIDS[pid]
         try:
             manufacturer = dev.manufacturer or "Canon"
         except (NotImplementedError, usb.core.USBError):

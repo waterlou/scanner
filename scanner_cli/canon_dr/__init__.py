@@ -45,8 +45,17 @@ __all__ = [
 
 # Vendor:product pairs we know how to drive. Extend as more models are
 # confirmed working — the protocol is shared across many DR-series units.
+#
+# 0x1641 — DR-P215 in *scanner-only* mode (auto-start switch on the back
+#          flipped; no CD-ROM emulation, no mass storage driver claim,
+#          bulk endpoints immediately accessible)
+# 0x1642 — DR-P215 in *CD-ROM + scanner* mode (default; presents as a USB
+#          Mass Storage device first, must be ejected to switch to
+#          scanner mode, and on macOS the mass-storage driver claim
+#          blocks our bulk access from user-space)
 KNOWN_PIDS = {
-    0x1642: "DR-P215 / P-215",
+    0x1641: "DR-P215 (scanner-only mode)",
+    0x1642: "DR-P215 (CD-ROM + scanner mode)",
     0x1643: "P-208",
     0x1908: "DR-P215II",
 }

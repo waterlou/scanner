@@ -19,7 +19,8 @@ import usb.core
 import usb.util
 
 VENDOR_ID = 0x1083  # Canon
-PRODUCT_ID = 0x1642  # DR-P215 / P-215
+PRODUCT_ID = 0x1641  # DR-P215 in scanner-only mode (auto-start switch on)
+# PRODUCT_ID = 0x1642  # DR-P215 in CD-ROM mode (default; needs eject to use)
 
 PKT_TYPE_CMD = 1
 PKT_TYPE_DATAIN = 3
@@ -118,6 +119,10 @@ def main() -> int:
     except usb.core.USBError as e:
         info(f"  clear_halt(out): {e}")
 
+    # 5d. Brief delay for the device to wake from low-power state.
+    info("sleeping 0.5s for the device to wake...")
+    time.sleep(0.5)
+
     # 5c. Try the standard USB Mass Storage Bulk-Only Transport protocol.
     # If the device is in CD-ROM emulation mode, it responds to CBW/CSW but
     # ignores Canon's custom 12-byte framing. This will tell us.
@@ -170,6 +175,14 @@ def main() -> int:
         info(f"  status: {bytes(s).hex()}  (last byte = status code)")
     except usb.core.USBError as e:
         info(f"  TEST_UNIT_READY failed: {e}")
+        # On Pipe error, the endpoint is stalled. Clear it for the next probe.
+        if "Pipe" in str(e) or "[Errno 32]" in str(e):
+            try:
+                dev.clear_halt(ep_in)
+                dev.clear_halt(ep_out)
+                info("  cleared halt after EPIPE")
+            except Exception:
+                pass
 
     # 6b. If still failing, try a USB device reset
     info("if bulk still failing, attempting USB device reset...")
@@ -200,6 +213,12 @@ def main() -> int:
         info(f"  status: {bytes(s).hex()}  (last byte = status code)")
     except usb.core.USBError as e:
         info(f"  TEST_UNIT_READY (post-reset) failed: {e}")
+        if "Pipe" in str(e) or "[Errno 32]" in str(e):
+            try:
+                dev.clear_halt(ep_in)
+                dev.clear_halt(ep_out)
+            except Exception:
+                pass
 
     # 7. Try INQUIRY
     info("sending INQUIRY (alloc=36)...")
