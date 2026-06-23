@@ -69,6 +69,10 @@ def _build_elevated_argv(argv: Sequence[str]) -> list[str]:
         # Strip any prior elevated marker, in case of nested re-execs.
         if a == ELEVATED_FLAG:
             continue
+        # Drop the explicit opt-out flag — it would propagate to the child
+        # and break the elevated re-exec.
+        if a == "--no-elevate":
+            continue
         cleaned.append(a)
     return [sys.executable, "-m", "scanner_cli"] + cleaned + [ELEVATED_FLAG]
 
@@ -89,11 +93,14 @@ def run_elevated(argv: Sequence[str]) -> int:
         return subprocess.call(new_argv)
     if method == "sudo":
         return subprocess.call(["sudo", "--"] + new_argv)
-    # osascript path: build an AppleScript that runs the same argv via
-    # /bin/sh, with admin privileges. Credentials are cached by sudo for
-    # the next ~5 minutes.
-    quoted = " ".join(shlex.quote(a) for a in new_argv)
-    as_script = f'do shell script {quoted!r} with administrator privileges'
+    # osascript path: build a single shell command line, then pass it to
+    # `do shell script "..." with administrator privileges`. Credentials
+    # are cached by sudo for the next ~5 minutes.
+    shell_cmd = " ".join(shlex.quote(a) for a in new_argv)
+    # AppleScript strings are double-quoted; escape backslashes & double
+    # quotes that appear in the shell command.
+    applescript_str = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
+    as_script = f'do shell script "{applescript_str}" with administrator privileges'
     proc = subprocess.run(
         ["osascript", "-e", as_script],
         stdout=subprocess.PIPE,
@@ -115,6 +122,8 @@ def reexec_if_needed(argv: Sequence[str]) -> bool:
     was performed (and the caller should exit with the returned code)."""
     if ELEVATED_FLAG in argv:
         return False  # already elevated
+    if "--no-elevate" in argv:
+        return False  # user explicitly opted out
     method = choose_elevation()
     if method == "root":
         # The caller is already root, but it asked for elevated mode

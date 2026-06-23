@@ -252,6 +252,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--scan-timeout", type=float, default=60.0,
         help="per-phase timeout in seconds (default: 60)",
     )
+    p_scan.add_argument(
+        "--no-elevate", action="store_true",
+        help="skip the admin-privilege prompt (will fail at USB claim; "
+             "useful to test the protocol code path)",
+    )
     p_scan.set_defaults(func=cmd_scan)
 
     return p
