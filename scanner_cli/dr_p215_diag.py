@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Standalone diagnostic for the DR-P215II USB layer.
+
+Useful when INQUIRY is timing out — prints the device state, attempts
+to wake it via a USB control transfer, and tries TEST_UNIT_READY +
+INQUIRY individually with timing.
+
+Run with sudo for the most diagnostic information:
+
+    sudo -E .venv/bin/python -m scanner_cli.dr_p215_diag
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+
+import usb.core
+import usb.util
+
+VENDOR_ID = 0x1083  # Canon
+PRODUCT_ID = 0x1642  # DR-P215 / P-215
+
+PKT_TYPE_CMD = 1
+PKT_TYPE_DATAIN = 3
+PKT_TYPE_STATUS = 4
+PKT_FLAG_CMD = 0x90
+PKT_FLAG_DATAIN = 0xD0
+USB_HEADER_LEN = 12
+USB_STATUS_LEN = 4
+
+
+def info(msg: str) -> None:
+    print(f"[diag] {msg}", file=sys.stderr, flush=True)
+
+
+def wrap_header(payload_length: int, pkt_type: int, flag: int) -> bytes:
+    """Build the 12-byte USB packet header (no payload)."""
+    import struct
+    xfer = payload_length + USB_HEADER_LEN - 4
+    hdr = bytearray(USB_HEADER_LEN)
+    hdr[1:4] = struct.pack("<I", xfer)[:3]
+    hdr[5] = pkt_type
+    hdr[6] = flag
+    return bytes(hdr)
+
+
+def main() -> int:
+    import os
+    info(f"running as uid={os.geteuid()}, euid={os.geteuid()}")
+    info(f"pyusb {usb.__version__ if hasattr(usb, '__version__') else 'unknown'}")
+
+    # 1. Find the device
+    dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
+    if dev is None:
+        info(f"ERROR: device {VENDOR_ID:04x}:{PRODUCT_ID:04x} not found via find()")
+        info("This usually means the device is in a low-power state or")
+        info("disconnected. Try: unplug and replug the USB cable, then")
+        info("wait 2-3 seconds before running this again.")
+        return 1
+    info(f"device found: {dev.manufacturer} {dev.product}  serial={dev.serial_number}")
+
+    # 2. Try to detach any kernel driver
+    try:
+        if dev.is_kernel_driver_active(0):
+            info("kernel driver active on interface 0, detaching...")
+            dev.detach_kernel_driver(0)
+            info("detached.")
+    except (NotImplementedError, usb.core.USBError) as e:
+        info(f"detach: {e}")
+
+    # 3. set_configuration
+    try:
+        dev.set_configuration()
+        info("set_configuration OK")
+    except usb.core.USBError as e:
+        info(f"set_configuration: {e}")
+        return 1
+
+    cfg = dev.get_active_configuration()
+    intf = cfg[(0, 0)]
+    ep_out = usb.util.find_descriptor(intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT)
+    ep_in = usb.util.find_descriptor(intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN)
+    if not ep_out or not ep_in:
+        info("ERROR: bulk endpoints not found")
+        return 1
+    info(f"OUT ep={ep_out.bEndpointAddress:#x}  IN ep={ep_in.bEndpointAddress:#x}")
+
+    # 4. Try to claim the interface
+    try:
+        usb.util.claim_interface(dev, 0)
+        info("claimed interface 0")
+    except usb.core.USBError as e:
+        info(f"claim_interface: {e}")
+        info("if this says 'Access denied', you need to run as root (sudo)")
+        return 1
+
+    # 5. Try a control transfer to wake the device
+    info("sending GET_DESCRIPTOR (control) to wake the device...")
+    try:
+        r = dev.ctrl_transfer(0x80, 0x06, 0x0100, 0, 18, timeout=5000)
+        info(f"GET_DESCRIPTOR OK, {len(r)} bytes: {r.hex()[:32]}...")
+    except usb.core.USBError as e:
+        info(f"GET_DESCRIPTOR failed: {e}")
+        info("device is unresponsive; try unplug/replug")
+
+    # 6. Try TEST_UNIT_READY
+    info("sending TEST_UNIT_READY...")
+    tur = bytes([0x00] + [0x00] * 11)  # 12-byte CDB
+    cmd = wrap_header(12, PKT_TYPE_CMD, PKT_FLAG_CMD) + tur
+    info(f"  cmd_pkt: {cmd.hex()}")
+    try:
+        w = ep_out.write(cmd, timeout=5000)
+        info(f"  wrote {w} bytes")
+        s = ep_in.read(USB_STATUS_LEN, timeout=5000)
+        info(f"  status: {bytes(s).hex()}  (last byte = status code)")
+    except usb.core.USBError as e:
+        info(f"  TEST_UNIT_READY failed: {e}")
+
+    # 7. Try INQUIRY
+    info("sending INQUIRY (alloc=36)...")
+    cdb = bytearray(12)
+    cdb[0] = 0x12
+    cdb[4] = 36
+    cmd = wrap_header(12, PKT_TYPE_CMD, PKT_FLAG_CMD) + bytes(cdb)
+    info(f"  cmd_pkt: {cmd.hex()}")
+    try:
+        w = ep_out.write(cmd, timeout=5000)
+        info(f"  wrote {w} bytes")
+        # Try a few read sizes to see what comes back
+        for size in (4, 12, 16, 48, 52):
+            try:
+                r = ep_in.read(size, timeout=3000)
+                info(f"  read {len(r)} bytes for size={size}: {bytes(r).hex()}")
+            except usb.core.USBTimeoutError:
+                info(f"  read timed out for size={size}")
+            except usb.core.USBError as e:
+                info(f"  read error for size={size}: {e}")
+                break
+    except usb.core.USBError as e:
+        info(f"  INQUIRY write failed: {e}")
+
+    # 8. Try REQUEST_SENSE
+    info("sending REQUEST_SENSE (alloc=14)...")
+    cdb = bytearray(12)
+    cdb[0] = 0x03
+    cdb[4] = 0x0E
+    cmd = wrap_header(12, PKT_TYPE_CMD, PKT_FLAG_CMD) + bytes(cdb)
+    try:
+        w = ep_out.write(cmd, timeout=5000)
+        info(f"  wrote {w} bytes")
+        r = ep_in.read(12 + 14, timeout=5000)
+        info(f"  read {len(r)} bytes: {bytes(r).hex()}")
+        if len(r) >= 26:
+            data = bytes(r)[12:]
+            sense_key = data[2] & 0x0F
+            asc = data[12]
+            ascq = data[13]
+            info(f"  sense key=0x{sense_key:02x}  ASC=0x{asc:02x}  ASCQ=0x{ascq:02x}")
+    except usb.core.USBError as e:
+        info(f"  REQUEST_SENSE failed: {e}")
+
+    # Cleanup
+    try:
+        usb.util.release_interface(dev, 0)
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
